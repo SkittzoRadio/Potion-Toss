@@ -158,6 +158,7 @@ namespace
             auto& bottle = firstPerson ? h.first : h.third;
             bottle = MakeBottle(a_potion);
             Attach(node, bottle.get(), offset);
+            SKSE::log::info("bottle firstPerson={} handFound={} modelLoaded={}", firstPerson, node != nullptr, bottle != nullptr);
         }
     }
 
@@ -184,6 +185,7 @@ namespace
         auto  player = RE::PlayerCharacter::GetSingleton();
         auto& h = hands[a_hand];
         auto  potion = h.potion;
+        SKSE::log::info("throw hand={} count={}", a_hand, CountOf(potion));
         if (CountOf(potion) <= 0) {
             Unready(a_hand, true);
             return;
@@ -283,6 +285,11 @@ namespace
         static bool thunk(RE::PlayerCharacter* a_this, RE::AlchemyItem* a_potion, RE::ExtraDataList* a_extra)
         {
             auto ui = RE::UI::GetSingleton();
+            SKSE::log::info("used '{}' poison={} food={} lastHand={} msSincePress={} favorites={} inventory={}",
+                a_potion ? a_potion->GetName() : "none",
+                a_potion && a_potion->IsPoison(), a_potion && a_potion->IsFood(), lastHand,
+                std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - lastPress).count(),
+                ui->IsMenuOpen(RE::FavoritesMenu::MENU_NAME), ui->IsMenuOpen(RE::InventoryMenu::MENU_NAME));
             const bool inMenu = ui->IsMenuOpen(RE::FavoritesMenu::MENU_NAME) || ui->IsMenuOpen(RE::InventoryMenu::MENU_NAME);
             if (a_potion && !a_potion->IsFood() && lastHand >= 0 && Clock::now() - lastPress < 500ms &&
                 (inMenu || cfg.wheelMode)) {
@@ -343,6 +350,12 @@ namespace
                 auto button = e->AsButtonEvent();
                 if (!button || !button->IsDown()) continue;
                 const auto device = button->GetDevice();
+                auto ui = RE::UI::GetSingleton();
+                if (ui->IsMenuOpen(RE::FavoritesMenu::MENU_NAME) || ui->IsMenuOpen(RE::InventoryMenu::MENU_NAME)) {
+                    SKSE::log::info("menu press: device={} key={} event='{}' leftKey={} rightKey={}",
+                        static_cast<int>(device), button->GetIDCode(), button->QUserEvent().c_str(),
+                        map->GetMappedKey(events->leftAttack, device), map->GetMappedKey(events->rightAttack, device));
+                }
                 if (button->GetIDCode() == map->GetMappedKey(events->leftAttack, device)) {
                     lastHand = kLeft;
                     lastPress = Clock::now();
@@ -381,6 +394,7 @@ namespace
                 DrinkHook::func = player.write_vfunc(0x10F, DrinkHook::thunk);
                 REL::Relocation<std::uintptr_t> attack{ RE::VTABLE_AttackBlockHandler[0] };
                 AttackHook::func = attack.write_vfunc(0x4, AttackHook::thunk);
+                SKSE::log::info("hooks installed");
                 break;
             }
         case SKSE::MessagingInterface::kPreLoadGame:
