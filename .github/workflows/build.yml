@@ -1,0 +1,22 @@
+name: Build
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Get vcpkg
+        run: |
+          git clone https://github.com/microsoft/vcpkg C:\v
+          C:\v\bootstrap-vcpkg.bat
+      - name: Configure
+        run: cmake -S . -B build -A x64 -DCMAKE_TOOLCHAIN_FILE=C:/v/scripts/buildsystems/vcpkg.cmake -DVCPKG_TARGET_TRIPLET=x64-windows-static-md
+      - name: Compile
+        run: cmake --build build --config Release --target HandToss
+      - name: Package
+        shell: pwsh
+        run: Copy-Item build/Release/HandToss.dll dist/SKSE/Plugins/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HandToss
+          path: dist
