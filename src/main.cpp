@@ -13,17 +13,29 @@ using Clock = std::chrono::steady_clock;
 
 namespace
 {
+    struct Grip
+    {
+        RE::NiPoint3 offset{ 0.0f, 0.0f, 0.0f };
+        RE::NiPoint3 degrees{ 0.0f, 0.0f, 0.0f };
+    };
+
     struct Config
     {
         float speed = 1400.0f;
         float gravity = 900.0f;
         float radius = 200.0f;
-        float offX = 0.0f, offY = 3.0f, offZ = 0.0f;
+        float gripHeight = 0.4f;     // where the fist holds the bottle: 0 = base, 1 = cork
+        float releaseDelay = 0.25f;  // seconds into the swing
+        float spin = 10.0f;          // radians per second in flight
+        Grip  grip[2];               // left, right
+        bool  swing = true;
         bool  wheelMode = false;
     } cfg;
 
+    // Read again every time a potion is readied, so the grip can be tuned in game.
     void LoadConfig()
     {
+        cfg = Config{};
         std::ifstream file("Data/SKSE/Plugins/HandToss.ini");
         std::string line;
         while (std::getline(file, line)) {
@@ -31,13 +43,28 @@ namespace
             if (eq == std::string::npos || line[0] == ';') continue;
             const auto key = line.substr(0, eq);
             const float v = std::strtof(line.c_str() + eq + 1, nullptr);
+            auto& l = cfg.grip[0];
+            auto& r = cfg.grip[1];
             if (key == "fSpeed") cfg.speed = v;
             else if (key == "fGravity") cfg.gravity = v;
             else if (key == "fSplashRadius") cfg.radius = v;
-            else if (key == "fOffsetX") cfg.offX = v;
-            else if (key == "fOffsetY") cfg.offY = v;
-            else if (key == "fOffsetZ") cfg.offZ = v;
+            else if (key == "fGripHeight") cfg.gripHeight = v;
+            else if (key == "fReleaseDelay") cfg.releaseDelay = v;
+            else if (key == "fSpin") cfg.spin = v;
+            else if (key == "bSwing") cfg.swing = v != 0.0f;
             else if (key == "bWheelMode") cfg.wheelMode = v != 0.0f;
+            else if (key == "fLeftOffsetX") l.offset.x = v;
+            else if (key == "fLeftOffsetY") l.offset.y = v;
+            else if (key == "fLeftOffsetZ") l.offset.z = v;
+            else if (key == "fLeftRotX") l.degrees.x = v;
+            else if (key == "fLeftRotY") l.degrees.y = v;
+            else if (key == "fLeftRotZ") l.degrees.z = v;
+            else if (key == "fRightOffsetX") r.offset.x = v;
+            else if (key == "fRightOffsetY") r.offset.y = v;
+            else if (key == "fRightOffsetZ") r.offset.z = v;
+            else if (key == "fRightRotX") r.degrees.x = v;
+            else if (key == "fRightRotY") r.degrees.y = v;
+            else if (key == "fRightRotZ") r.degrees.z = v;
         }
     }
 
@@ -50,6 +77,7 @@ namespace
         RE::TESForm*                   baseline = nullptr;
         bool                           sampled = false;
         int                            frames = 0;
+        float                          releaseIn = -1.0f;  // >= 0 while swinging
         RE::NiPointer<RE::NiAVObject>  first, third;
     };
 
@@ -57,6 +85,7 @@ namespace
     {
         RE::AlchemyItem*              potion;
         RE::NiPoint3                  pos, vel;
+        RE::NiPoint3                  axis;  // tumble axis
         float                         age = 0.0f;
         RE::NiPointer<RE::NiAVObject> model;
     };
@@ -150,16 +179,33 @@ namespace
         auto& h = hands[a_hand];
         h.potion = a_potion;
         h.previous = previous;
+        LoadConfig();
 
-        const auto nodeName = a_hand == kLeft ? "NPC L Hand [LHnd]"sv : "NPC R Hand [RHnd]"sv;
-        const RE::NiPoint3 offset{ cfg.offX, cfg.offY, cfg.offZ };
+        // The game's weapon nodes sit inside the fist; fall back to the hand bone.
+        const auto gripName = a_hand == kLeft ? "SHIELD"sv : "WEAPON"sv;
+        const auto handName = a_hand == kLeft ? "NPC L Hand [LHnd]"sv : "NPC R Hand [RHnd]"sv;
+        const auto& grip = cfg.grip[a_hand];
+
+        constexpr float toRadians = 0.0174532925f;
+        RE::NiMatrix3 rotation;
+        rotation.SetEulerAnglesXYZ(grip.degrees.x * toRadians, grip.degrees.y * toRadians, grip.degrees.z * toRadians);
+
+        // Slide the bottle so the fist closes partway up it, wherever the model's origin is.
+        const float low = a_potion->boundData.boundMin.z;
+        const float high = a_potion->boundData.boundMax.z;
+        const RE::NiPoint3 held{ 0.0f, 0.0f, low + (high - low) * cfg.gripHeight };
+        const RE::NiPoint3 place = grip.offset - rotation * held;
+
         for (bool firstPerson : { true, false }) {
             auto root = player->Get3D(firstPerson);
-            auto node = root ? root->GetObjectByName(nodeName) : nullptr;
+            auto node = root ? root->GetObjectByName(gripName) : nullptr;
+            if (!node && root) node = root->GetObjectByName(handName);
             auto& bottle = firstPerson ? h.first : h.third;
             bottle = MakeBottle(a_potion);
-            Attach(node, bottle.get(), offset);
-            SKSE::log::info("bottle firstPerson={} handFound={} modelLoaded={}", firstPerson, node != nullptr, bottle != nullptr);
+            if (bottle) bottle->local.rotate = rotation;
+            Attach(node, bottle.get(), place);
+            SKSE::log::info("bottle firstPerson={} handFound={} modelLoaded={} height={}..{}",
+                firstPerson, node != nullptr, bottle != nullptr, low, high);
         }
     }
 
@@ -199,7 +245,8 @@ namespace
         Flying f{ potion };
         f.pos = player->GetPosition();
         f.pos.z += player->GetHeight() * 0.85f;
-        f.pos += dir * 30.0f;
+        f.axis = { std::cos(yaw), -std::sin(yaw), 0.0f };  // the player's right
+        f.pos += dir * 30.0f + f.axis * (a_hand == kLeft ? -18.0f : 18.0f);
         f.vel = dir * cfg.speed;
         f.model = MakeBottle(potion);
         if (auto root = player->Get3D(false); root && root->parent) {
@@ -209,6 +256,21 @@ namespace
 
         player->RemoveItem(potion, 1, RE::ITEM_REMOVE_REASON::kRemove, nullptr, nullptr);
         if (CountOf(potion) <= 0) Unready(a_hand, true);
+    }
+
+    // Swing the arm, then let go partway through.
+    void StartThrow(int a_hand)
+    {
+        auto& h = hands[a_hand];
+        if (h.releaseIn >= 0.0f) return;  // already swinging
+        if (!cfg.swing) {
+            Throw(a_hand);
+            return;
+        }
+        const bool played = RE::PlayerCharacter::GetSingleton()->NotifyAnimationGraph(
+            a_hand == kLeft ? "attackStartLeftHand" : "attackStart");
+        SKSE::log::info("swing hand={} played={}", a_hand, played);
+        h.releaseIn = played ? cfg.releaseDelay : 0.0f;
     }
 
     // True if the path between two points is blocked; a_to becomes the hit point.
@@ -251,6 +313,14 @@ namespace
         for (int i = 0; i < 2; ++i) {
             auto& h = hands[i];
             if (!h.potion) continue;
+            if (h.releaseIn >= 0.0f) {
+                h.releaseIn -= a_delta;
+                if (h.releaseIn <= 0.0f) {
+                    h.releaseIn = -1.0f;
+                    Throw(i);
+                }
+                if (!h.potion) continue;
+            }
             auto now = RE::PlayerCharacter::GetSingleton()->GetEquippedObject(i == kLeft);
             if (!h.sampled) {
                 if (++h.frames > 30) { h.baseline = now; h.sampled = true; }
@@ -268,6 +338,7 @@ namespace
             f.pos = next;
             if (f.model && f.model->parent) {
                 f.model->local.translate = f.pos - f.model->parent->world.translate;
+                f.model->local.rotate.MakeRotation(f.age * cfg.spin, f.axis);
                 RE::NiUpdateData data{};
                 f.model->Update(data);
             }
@@ -341,9 +412,11 @@ namespace
             else if (a_event->QUserEvent() == events->rightAttack) hand = kRight;
 
             if (hand >= 0) {
-                if (a_event->IsDown() && hands[hand].potion) {
+                // With hands lowered, let the game raise them first.
+                const bool drawn = RE::PlayerCharacter::GetSingleton()->AsActorState()->IsWeaponDrawn();
+                if (a_event->IsDown() && hands[hand].potion && drawn) {
                     swallow[hand] = true;
-                    Throw(hand);
+                    StartThrow(hand);
                     return;
                 }
                 if (swallow[hand]) {
