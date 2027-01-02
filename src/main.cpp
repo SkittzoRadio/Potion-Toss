@@ -355,6 +355,62 @@ namespace
         }
     }
 
+    // Favorite Wheel (a separate mod) removes clicks before anything else sees them.
+    bool WheelOpen()
+    {
+        auto ui = RE::UI::GetSingleton();
+        return ui->IsMenuOpen("FavoriteWheelMenu") || ui->IsMenuOpen("FavoriteWheelPauseMenu");
+    }
+
+    // Only looks at the input, then passes it on unchanged.
+    struct DispatchHook
+    {
+        static void thunk(RE::BSTEventSource<RE::InputEvent*>* a_source, RE::InputEvent** a_events)
+        {
+            if (a_events && WheelOpen()) {
+                for (auto e = *a_events; e; e = e->next) {
+                    auto button = e->AsButtonEvent();
+                    if (!button || !button->IsDown()) continue;
+                    const auto device = button->GetDevice();
+                    const auto key = button->GetIDCode();
+                    int  hand = -1;
+                    bool use = false;  // the wheel's plain "use": drink as usual
+                    if (device == RE::INPUT_DEVICE::kMouse) {
+                        if (key == 0) hand = kRight;
+                        else if (key == 1) hand = kLeft;
+                    } else if (device == RE::INPUT_DEVICE::kGamepad) {
+                        if (key == 0x0009 || key == 0x0100) hand = kLeft;         // LT, LB
+                        else if (key == 0x000A || key == 0x0200) hand = kRight;   // RT, RB
+                        else use = key == 0x1000 || key == 0x4000;                // A, X
+                    } else if (device == RE::INPUT_DEVICE::kKeyboard) {
+                        use = key == 28;  // Enter
+                    }
+                    if (hand >= 0) {
+                        lastHand = hand;
+                        lastPress = Clock::now();
+                        lastInMenu = true;
+                        SKSE::log::info("wheel press: hand={}", hand);
+                    } else if (use) {
+                        lastHand = -1;
+                    }
+                }
+            }
+            func(a_source, a_events);
+        }
+        static inline REL::Relocation<decltype(thunk)> func;
+
+        static void Install()
+        {
+            REL::Relocation<std::uintptr_t> site{ RELOCATION_ID(67315, 68617), 0x7B };
+            if (*reinterpret_cast<const std::uint8_t*>(site.address()) != 0xE8) {
+                SKSE::log::error("input hook: unexpected game code, wheel support off");
+                return;
+            }
+            func = SKSE::GetTrampoline().write_call<5>(site.address(), thunk);
+            SKSE::log::info("input hook installed");
+        }
+    };
+
     // Catches a potion as it is picked, before drinking animation mods see it.
     struct EquipHook
     {
@@ -385,6 +441,7 @@ namespace
             static bool done = false;
             if (done) return;
             done = true;
+            DispatchHook::Install();
             REL::Relocation<std::uintptr_t> site{ RELOCATION_ID(37938, 38894), REL::VariantOffset(0xE5, 0x170, 0xE5) };
             if (*reinterpret_cast<const std::uint8_t*>(site.address()) != 0xE8) {
                 SKSE::log::error("potion hook: unexpected game code, not installed");
@@ -450,6 +507,7 @@ namespace
                         static_cast<int>(device), button->GetIDCode(), button->QUserEvent().c_str(),
                         map->GetMappedKey(events->leftAttack, device), map->GetMappedKey(events->rightAttack, device));
                 }
+                if (WheelOpen()) continue;  // handled by DispatchHook
                 if (button->GetIDCode() == map->GetMappedKey(events->leftAttack, device)) {
                     lastHand = kLeft;
                     lastPress = Clock::now();
