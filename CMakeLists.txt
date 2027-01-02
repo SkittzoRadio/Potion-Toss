@@ -15,5 +15,17 @@ FetchContent_Declare(CommonLibSSE
 FetchContent_MakeAvailable(CommonLibSSE)
 include(${commonlibsse_SOURCE_DIR}/cmake/CommonLibSSE.cmake)
 
-add_commonlibsse_plugin(${PROJECT_NAME} SOURCES src/main.cpp)
+# Header for the in-game settings menu (MIT licensed, fixed version)
+file(DOWNLOAD
+    https://raw.githubusercontent.com/QTR-Modding/SKSE-Menu-Framework-3-Example/aa8effa0fea681d89633541991072c7d4bbe6b93/include/SKSEMenuFramework.h
+    ${CMAKE_BINARY_DIR}/smf/SKSEMenuFramework.h
+    TLS_VERIFY ON STATUS smf_status)
+list(GET smf_status 0 smf_code)
+if(NOT smf_code EQUAL 0)
+    message(FATAL_ERROR "Could not download SKSEMenuFramework.h: ${smf_status}")
+endif()
+
+add_commonlibsse_plugin(${PROJECT_NAME} SOURCES src/main.cpp src/menu.cpp)
+target_include_directories(${PROJECT_NAME} PRIVATE ${CMAKE_BINARY_DIR}/smf)
+
 target_precompile_headers(${PROJECT_NAME} PRIVATE src/pch.h)
