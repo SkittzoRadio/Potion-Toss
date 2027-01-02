@@ -28,6 +28,13 @@ namespace
         float releaseDelay = 0.25f;  // seconds into the swing
         float spin = 10.0f;          // radians per second in flight
         Grip  grip[2];               // left, right
+        // Skyrim.esm form IDs
+        RE::FormID breakSound = 0x10FE9A;    // QSTTG01UrnSmashSD
+        RE::FormID glassSound = 0x051786;    // PHYBottleSmallHSD
+        RE::FormID potionEffect = 0x10FDF8;  // MAGDwarvenSteamImpact (white cloud)
+        RE::FormID poisonEffect = 0x0FFF4A;  // MAGPoisonSprayImpact
+        float      effectScale = 1.0f;
+        float      effectSeconds = 2.5f;
         bool  swing = true;
         bool  wheelMode = false;
     } cfg;
@@ -43,6 +50,7 @@ namespace
             if (eq == std::string::npos || line[0] == ';') continue;
             const auto key = line.substr(0, eq);
             const float v = std::strtof(line.c_str() + eq + 1, nullptr);
+            const auto id = static_cast<RE::FormID>(std::strtoul(line.c_str() + eq + 1, nullptr, 16));
             auto& l = cfg.grip[0];
             auto& r = cfg.grip[1];
             if (key == "fSpeed") cfg.speed = v;
@@ -51,6 +59,12 @@ namespace
             else if (key == "fGripHeight") cfg.gripHeight = v;
             else if (key == "fReleaseDelay") cfg.releaseDelay = v;
             else if (key == "fSpin") cfg.spin = v;
+            else if (key == "sBreakSound") cfg.breakSound = id;
+            else if (key == "sGlassSound") cfg.glassSound = id;
+            else if (key == "sPotionEffect") cfg.potionEffect = id;
+            else if (key == "sPoisonEffect") cfg.poisonEffect = id;
+            else if (key == "fEffectScale") cfg.effectScale = v;
+            else if (key == "fEffectSeconds") cfg.effectSeconds = v;
             else if (key == "bSwing") cfg.swing = v != 0.0f;
             else if (key == "bWheelMode") cfg.wheelMode = v != 0.0f;
             else if (key == "fLeftOffsetX") l.offset.x = v;
@@ -227,6 +241,34 @@ namespace
         }
     }
 
+    void PlayAt(RE::FormID a_sound, const RE::NiPoint3& a_at)
+    {
+        auto sound = RE::TESDataHandler::GetSingleton()->LookupForm<RE::BGSSoundDescriptorForm>(a_sound, "Skyrim.esm");
+        if (!sound) return;
+        RE::BSSoundHandle handle;
+        RE::BSAudioManager::GetSingleton()->GetSoundHandle(handle, sound);
+        handle.SetPosition(a_at);
+        handle.Play();
+    }
+
+    // The bottle breaking: sound and a puff at the point of contact.
+    void Shatter(RE::AlchemyItem* a_potion, const RE::NiPoint3& a_at)
+    {
+        PlayAt(cfg.breakSound, a_at);
+        PlayAt(cfg.glassSound, a_at);
+
+        const auto id = a_potion->IsPoison() ? cfg.poisonEffect : cfg.potionEffect;
+        auto impact = RE::TESDataHandler::GetSingleton()->LookupForm<RE::BGSImpactData>(id, "Skyrim.esm");
+        auto cell = RE::PlayerCharacter::GetSingleton()->GetParentCell();
+        bool spawned = false;
+        if (impact && cell) {
+            const RE::NiPoint3 upright{ 0.0f, 0.0f, 0.0f };
+            spawned = RE::BSTempEffectParticle::Spawn(
+                cell, cfg.effectSeconds, impact->GetModel(), upright, a_at, cfg.effectScale, 7, nullptr) != nullptr;
+        }
+        SKSE::log::info("shatter effectFound={} spawned={}", impact != nullptr, spawned);
+    }
+
     void Throw(int a_hand)
     {
         auto  player = RE::PlayerCharacter::GetSingleton();
@@ -343,6 +385,7 @@ namespace
                 f.model->Update(data);
             }
             if (hit) {
+                Shatter(f.potion, f.pos);
                 Splash(f.potion, f.pos);
                 Detach(f.model);
                 flying.erase(flying.begin() + i);
