@@ -2,6 +2,8 @@
 #include "RE/Skyrim.h"
 #include "SKSE/SKSE.h"
 
+#include "config.h"
+
 #include <chrono>
 #include <cmath>
 #include <fstream>
@@ -13,75 +15,6 @@ using Clock = std::chrono::steady_clock;
 
 namespace
 {
-    struct Grip
-    {
-        RE::NiPoint3 offset{ 0.0f, 0.0f, 0.0f };
-        RE::NiPoint3 degrees{ 0.0f, 0.0f, 0.0f };
-    };
-
-    struct Config
-    {
-        float speed = 1400.0f;
-        float gravity = 900.0f;
-        float radius = 200.0f;
-        float gripHeight = 0.4f;     // where the fist holds the bottle: 0 = base, 1 = cork
-        float releaseDelay = 0.25f;  // seconds into the swing
-        float spin = 10.0f;          // radians per second in flight
-        Grip  grip[2];               // left, right
-        // Skyrim.esm form IDs
-        RE::FormID breakSound = 0x10FE9A;    // QSTTG01UrnSmashSD
-        RE::FormID glassSound = 0x051786;    // PHYBottleSmallHSD
-        RE::FormID potionEffect = 0x10FDF8;  // MAGDwarvenSteamImpact (white cloud)
-        RE::FormID poisonEffect = 0x0FFF4A;  // MAGPoisonSprayImpact
-        float      effectScale = 1.0f;
-        float      effectSeconds = 2.5f;
-        bool  swing = true;
-        bool  wheelMode = false;
-    } cfg;
-
-    // Read again every time a potion is readied, so the grip can be tuned in game.
-    void LoadConfig()
-    {
-        cfg = Config{};
-        std::ifstream file("Data/SKSE/Plugins/HandToss.ini");
-        std::string line;
-        while (std::getline(file, line)) {
-            const auto eq = line.find('=');
-            if (eq == std::string::npos || line[0] == ';') continue;
-            const auto key = line.substr(0, eq);
-            const float v = std::strtof(line.c_str() + eq + 1, nullptr);
-            const auto id = static_cast<RE::FormID>(std::strtoul(line.c_str() + eq + 1, nullptr, 16));
-            auto& l = cfg.grip[0];
-            auto& r = cfg.grip[1];
-            if (key == "fSpeed") cfg.speed = v;
-            else if (key == "fGravity") cfg.gravity = v;
-            else if (key == "fSplashRadius") cfg.radius = v;
-            else if (key == "fGripHeight") cfg.gripHeight = v;
-            else if (key == "fReleaseDelay") cfg.releaseDelay = v;
-            else if (key == "fSpin") cfg.spin = v;
-            else if (key == "sBreakSound") cfg.breakSound = id;
-            else if (key == "sGlassSound") cfg.glassSound = id;
-            else if (key == "sPotionEffect") cfg.potionEffect = id;
-            else if (key == "sPoisonEffect") cfg.poisonEffect = id;
-            else if (key == "fEffectScale") cfg.effectScale = v;
-            else if (key == "fEffectSeconds") cfg.effectSeconds = v;
-            else if (key == "bSwing") cfg.swing = v != 0.0f;
-            else if (key == "bWheelMode") cfg.wheelMode = v != 0.0f;
-            else if (key == "fLeftOffsetX") l.offset.x = v;
-            else if (key == "fLeftOffsetY") l.offset.y = v;
-            else if (key == "fLeftOffsetZ") l.offset.z = v;
-            else if (key == "fLeftRotX") l.degrees.x = v;
-            else if (key == "fLeftRotY") l.degrees.y = v;
-            else if (key == "fLeftRotZ") l.degrees.z = v;
-            else if (key == "fRightOffsetX") r.offset.x = v;
-            else if (key == "fRightOffsetY") r.offset.y = v;
-            else if (key == "fRightOffsetZ") r.offset.z = v;
-            else if (key == "fRightRotX") r.degrees.x = v;
-            else if (key == "fRightRotY") r.degrees.y = v;
-            else if (key == "fRightRotZ") r.degrees.z = v;
-        }
-    }
-
     enum Hand { kLeft = 0, kRight = 1 };
 
     struct Readied
@@ -174,6 +107,25 @@ namespace
         h = Readied{};
     }
 
+    void Place(RE::NiAVObject* a_bottle, RE::AlchemyItem* a_potion, int a_hand)
+    {
+        if (!a_bottle) return;
+        const auto& grip = cfg.grip[a_hand];
+        constexpr float toRadians = 0.0174532925f;
+        RE::NiMatrix3 rotation;
+        rotation.SetEulerAnglesXYZ(grip.degrees.x * toRadians, grip.degrees.y * toRadians, grip.degrees.z * toRadians);
+
+        // Slide the bottle so the fist closes partway up it, wherever the model's origin is.
+        const float low = a_potion->boundData.boundMin.z;
+        const float high = a_potion->boundData.boundMax.z;
+        const RE::NiPoint3 held{ 0.0f, 0.0f, low + (high - low) * cfg.gripHeight };
+
+        a_bottle->local.rotate = rotation;
+        a_bottle->local.translate = grip.offset - rotation * held;
+        RE::NiUpdateData data{};
+        a_bottle->Update(data);
+    }
+
     void Ready(int a_hand, RE::AlchemyItem* a_potion)
     {
         auto player = RE::PlayerCharacter::GetSingleton();
@@ -193,33 +145,21 @@ namespace
         auto& h = hands[a_hand];
         h.potion = a_potion;
         h.previous = previous;
-        LoadConfig();
 
         // The game's weapon nodes sit inside the fist; fall back to the hand bone.
         const auto gripName = a_hand == kLeft ? "SHIELD"sv : "WEAPON"sv;
         const auto handName = a_hand == kLeft ? "NPC L Hand [LHnd]"sv : "NPC R Hand [RHnd]"sv;
-        const auto& grip = cfg.grip[a_hand];
-
-        constexpr float toRadians = 0.0174532925f;
-        RE::NiMatrix3 rotation;
-        rotation.SetEulerAnglesXYZ(grip.degrees.x * toRadians, grip.degrees.y * toRadians, grip.degrees.z * toRadians);
-
-        // Slide the bottle so the fist closes partway up it, wherever the model's origin is.
-        const float low = a_potion->boundData.boundMin.z;
-        const float high = a_potion->boundData.boundMax.z;
-        const RE::NiPoint3 held{ 0.0f, 0.0f, low + (high - low) * cfg.gripHeight };
-        const RE::NiPoint3 place = grip.offset - rotation * held;
-
         for (bool firstPerson : { true, false }) {
             auto root = player->Get3D(firstPerson);
             auto node = root ? root->GetObjectByName(gripName) : nullptr;
             if (!node && root) node = root->GetObjectByName(handName);
             auto& bottle = firstPerson ? h.first : h.third;
             bottle = MakeBottle(a_potion);
-            if (bottle) bottle->local.rotate = rotation;
-            Attach(node, bottle.get(), place);
+            Attach(node, bottle.get(), {});
+            Place(bottle.get(), a_potion, a_hand);
             SKSE::log::info("bottle firstPerson={} handFound={} modelLoaded={} height={}..{}",
-                firstPerson, node != nullptr, bottle != nullptr, low, high);
+                firstPerson, node != nullptr, bottle != nullptr,
+                a_potion->boundData.boundMin.z, a_potion->boundData.boundMax.z);
         }
     }
 
@@ -269,6 +209,28 @@ namespace
         SKSE::log::info("shatter effectFound={} spawned={}", impact != nullptr, spawned);
     }
 
+    // True if the path between two points is blocked; a_to becomes the hit point.
+    bool HitsWorld(const RE::NiPoint3& a_from, RE::NiPoint3& a_to)
+    {
+        auto player = RE::PlayerCharacter::GetSingleton();
+        auto cell = player->GetParentCell();
+        auto world = cell ? cell->GetbhkWorld() : nullptr;
+        if (!world) return false;
+
+        const float scale = RE::bhkWorld::GetWorldScale();
+        RE::bhkPickData pick{};
+        pick.rayInput.from = a_from * scale;
+        pick.rayInput.to = a_to * scale;
+        player->GetCollisionFilterInfo(pick.rayInput.filterInfo);
+        {
+            RE::BSReadLockGuard lock(world->worldLock);
+            world->PickObject(pick);
+        }
+        if (!pick.rayOutput.HasHit()) return false;
+        a_to = a_from + (a_to - a_from) * pick.rayOutput.hitFraction;
+        return true;
+    }
+
     void Throw(int a_hand)
     {
         auto  player = RE::PlayerCharacter::GetSingleton();
@@ -282,13 +244,25 @@ namespace
 
         const float pitch = player->data.angle.x;
         const float yaw = player->data.angle.z;
-        const RE::NiPoint3 dir{ std::sin(yaw) * std::cos(pitch), std::cos(yaw) * std::cos(pitch), -std::sin(pitch) };
+        RE::NiPoint3 dir{ std::sin(yaw) * std::cos(pitch), std::cos(yaw) * std::cos(pitch), -std::sin(pitch) };
 
         Flying f{ potion };
+        f.axis = { std::cos(yaw), -std::sin(yaw), 0.0f };  // the player's right
         f.pos = player->GetPosition();
         f.pos.z += player->GetHeight() * 0.85f;
-        f.axis = { std::cos(yaw), -std::sin(yaw), 0.0f };  // the player's right
         f.pos += dir * 30.0f + f.axis * (a_hand == kLeft ? -18.0f : 18.0f);
+
+        auto camera = RE::PlayerCamera::GetSingleton();
+        if (camera && camera->IsInThirdPerson() && camera->cameraRoot) {
+            // Leave from the hand and head for whatever is under the crosshair.
+            if (h.third) f.pos = h.third->world.translate;
+            const auto& view = camera->cameraRoot->world;
+            const RE::NiPoint3 forward = view.rotate * RE::NiPoint3{ 0.0f, 1.0f, 0.0f };
+            RE::NiPoint3 target = view.translate + forward * 4000.0f;
+            HitsWorld(view.translate + forward * 150.0f, target);
+            dir = target - f.pos;
+            dir.Unitize();
+        }
         f.vel = dir * cfg.speed;
         f.model = MakeBottle(potion);
         if (auto root = player->Get3D(false); root && root->parent) {
@@ -315,28 +289,6 @@ namespace
         h.releaseIn = played ? cfg.releaseDelay : 0.0f;
     }
 
-    // True if the path between two points is blocked; a_to becomes the hit point.
-    bool HitsWorld(const RE::NiPoint3& a_from, RE::NiPoint3& a_to)
-    {
-        auto player = RE::PlayerCharacter::GetSingleton();
-        auto cell = player->GetParentCell();
-        auto world = cell ? cell->GetbhkWorld() : nullptr;
-        if (!world) return false;
-
-        const float scale = RE::bhkWorld::GetWorldScale();
-        RE::bhkPickData pick{};
-        pick.rayInput.from = a_from * scale;
-        pick.rayInput.to = a_to * scale;
-        player->GetCollisionFilterInfo(pick.rayInput.filterInfo);
-        {
-            RE::BSReadLockGuard lock(world->worldLock);
-            world->PickObject(pick);
-        }
-        if (!pick.rayOutput.HasHit()) return false;
-        a_to = a_from + (a_to - a_from) * pick.rayOutput.hitFraction;
-        return true;
-    }
-
     bool HitsActor(const RE::NiPoint3& a_at)
     {
         for (auto& handle : RE::ProcessLists::GetSingleton()->highActorHandles) {
@@ -352,6 +304,14 @@ namespace
 
     void Tick(float a_delta)
     {
+        if (regrip.exchange(false)) {  // settings changed in the menu
+            for (int i = 0; i < 2; ++i) {
+                if (!hands[i].potion) continue;
+                Place(hands[i].first.get(), hands[i].potion, i);
+                Place(hands[i].third.get(), hands[i].potion, i);
+            }
+        }
+
         for (int i = 0; i < 2; ++i) {
             auto& h = hands[i];
             if (!h.potion) continue;
@@ -532,6 +492,7 @@ namespace
                 REL::Relocation<std::uintptr_t> attack{ RE::VTABLE_AttackBlockHandler[0] };
                 AttackHook::func = attack.write_vfunc(0x4, AttackHook::thunk);
                 SKSE::log::info("hooks installed");
+                RegisterMenu();
                 break;
             }
         case SKSE::MessagingInterface::kPostLoadGame:
