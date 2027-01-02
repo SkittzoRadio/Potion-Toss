@@ -65,6 +65,7 @@ namespace
     std::vector<Flying> flying;
     bool                swallow[2] = { false, false };
     int                 lastHand = -1;
+    bool                lastInMenu = false;
     Clock::time_point   lastPress;
 
     std::int32_t CountOf(RE::TESBoundObject* a_item)
@@ -280,27 +281,44 @@ namespace
         }
     }
 
-    struct DrinkHook
+    // Catches a potion as it is picked, before drinking animation mods see it.
+    struct EquipHook
     {
-        static bool thunk(RE::PlayerCharacter* a_this, RE::AlchemyItem* a_potion, RE::ExtraDataList* a_extra)
+        static void thunk(RE::ActorEquipManager* a_manager, RE::Actor* a_actor, RE::TESBoundObject* a_object, std::uint64_t a_params)
         {
-            auto ui = RE::UI::GetSingleton();
-            SKSE::log::info("used '{}' poison={} food={} lastHand={} msSincePress={} favorites={} inventory={}",
-                a_potion ? a_potion->GetName() : "none",
-                a_potion && a_potion->IsPoison(), a_potion && a_potion->IsFood(), lastHand,
-                std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - lastPress).count(),
-                ui->IsMenuOpen(RE::FavoritesMenu::MENU_NAME), ui->IsMenuOpen(RE::InventoryMenu::MENU_NAME));
-            const bool inMenu = ui->IsMenuOpen(RE::FavoritesMenu::MENU_NAME) || ui->IsMenuOpen(RE::InventoryMenu::MENU_NAME);
-            if (a_potion && !a_potion->IsFood() && lastHand >= 0 && Clock::now() - lastPress < 500ms &&
-                (inMenu || cfg.wheelMode)) {
-                const int hand = lastHand;
-                lastHand = -1;
-                Ready(hand, a_potion);
-                return false;
+            auto potion = a_object ? a_object->As<RE::AlchemyItem>() : nullptr;
+            if (potion && a_actor && a_actor->IsPlayerRef()) {
+                const auto age = Clock::now() - lastPress;
+                SKSE::log::info("used '{}' poison={} food={} lastHand={} msSincePress={} pressedInMenu={}",
+                    potion->GetName(), potion->IsPoison(), potion->IsFood(), lastHand,
+                    std::chrono::duration_cast<std::chrono::milliseconds>(age).count(), lastInMenu);
+                const bool fromMenu = lastInMenu && age < 2000ms;
+                const bool fromWheel = cfg.wheelMode && age < 1500ms;
+                if (!potion->IsFood() && lastHand >= 0 && (fromMenu || fromWheel)) {
+                    const int hand = lastHand;
+                    lastHand = -1;
+                    Ready(hand, potion);
+                    return;
+                }
             }
-            return func(a_this, a_potion, a_extra);
+            func(a_manager, a_actor, a_object, a_params);
         }
         static inline REL::Relocation<decltype(thunk)> func;
+
+        // Installed after loading a game so that it runs before other mods' hooks here.
+        static void Install()
+        {
+            static bool done = false;
+            if (done) return;
+            done = true;
+            REL::Relocation<std::uintptr_t> site{ RELOCATION_ID(37938, 38894), REL::VariantOffset(0xE5, 0x170, 0xE5) };
+            if (*reinterpret_cast<const std::uint8_t*>(site.address()) != 0xE8) {
+                SKSE::log::error("potion hook: unexpected game code, not installed");
+                return;
+            }
+            func = SKSE::GetTrampoline().write_call<5>(site.address(), thunk);
+            SKSE::log::info("potion hook installed");
+        }
     };
 
     struct UpdateHook
@@ -359,9 +377,13 @@ namespace
                 if (button->GetIDCode() == map->GetMappedKey(events->leftAttack, device)) {
                     lastHand = kLeft;
                     lastPress = Clock::now();
+                    lastInMenu = ui->IsMenuOpen(RE::FavoritesMenu::MENU_NAME) || ui->IsMenuOpen(RE::InventoryMenu::MENU_NAME);
                 } else if (button->GetIDCode() == map->GetMappedKey(events->rightAttack, device)) {
                     lastHand = kRight;
                     lastPress = Clock::now();
+                    lastInMenu = ui->IsMenuOpen(RE::FavoritesMenu::MENU_NAME) || ui->IsMenuOpen(RE::InventoryMenu::MENU_NAME);
+                } else if (button->QUserEvent() == events->accept) {
+                    lastHand = -1;  // a normal "use" press: drink as usual
                 }
             }
             return RE::BSEventNotifyControl::kContinue;
@@ -391,14 +413,19 @@ namespace
             {
                 REL::Relocation<std::uintptr_t> player{ RE::VTABLE_PlayerCharacter[0] };
                 UpdateHook::func = player.write_vfunc(0xAD, UpdateHook::thunk);
-                DrinkHook::func = player.write_vfunc(0x10F, DrinkHook::thunk);
                 REL::Relocation<std::uintptr_t> attack{ RE::VTABLE_AttackBlockHandler[0] };
                 AttackHook::func = attack.write_vfunc(0x4, AttackHook::thunk);
                 SKSE::log::info("hooks installed");
                 break;
             }
-        case SKSE::MessagingInterface::kPreLoadGame:
+        case SKSE::MessagingInterface::kPostLoadGame:
+            EquipHook::Install();
+            break;
         case SKSE::MessagingInterface::kNewGame:
+            EquipHook::Install();
+            Reset();
+            break;
+        case SKSE::MessagingInterface::kPreLoadGame:
             Reset();
             break;
         }
@@ -407,7 +434,7 @@ namespace
 
 SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
-    SKSE::Init(a_skse);
+    SKSE::Init(a_skse, { .trampoline = true, .trampolineSize = 64 });
     LoadConfig();
     SKSE::GetMessagingInterface()->RegisterListener(OnMessage);
     return true;
