@@ -442,6 +442,7 @@ namespace
             if (done) return;
             done = true;
             DispatchHook::Install();
+            InstallPoisonHook();
             REL::Relocation<std::uintptr_t> site{ RELOCATION_ID(37938, 38894), REL::VariantOffset(0xE5, 0x170, 0xE5) };
             if (*reinterpret_cast<const std::uint8_t*>(site.address()) != 0xE8) {
                 SKSE::log::error("potion hook: unexpected game code, not installed");
@@ -565,6 +566,21 @@ namespace
             break;
         }
     }
+}
+
+// Same rule as for potions: only a left/right press made in a menu readies it.
+bool TryReady(RE::AlchemyItem* a_item)
+{
+    const auto age = Clock::now() - lastPress;
+    SKSE::log::info("poison used '{}' lastHand={} msSincePress={} pressedInMenu={}", a_item->GetName(), lastHand,
+        std::chrono::duration_cast<std::chrono::milliseconds>(age).count(), lastInMenu);
+    const bool fromMenu = lastInMenu && age < 2000ms;
+    const bool fromWheel = cfg.wheelMode && age < 1500ms;
+    if (lastHand < 0 || !(fromMenu || fromWheel)) return false;
+    const int hand = lastHand;
+    lastHand = -1;
+    Ready(hand, a_item);
+    return true;
 }
 
 SKSEPluginLoad(const SKSE::LoadInterface* a_skse)

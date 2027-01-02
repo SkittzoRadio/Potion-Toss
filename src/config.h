@@ -108,3 +108,5 @@ inline bool SaveConfig()
 }
 
 void RegisterMenu();  // menu.cpp
+void InstallPoisonHook();              // poison.cpp
+bool TryReady(RE::AlchemyItem* a_item);  // main.cpp
