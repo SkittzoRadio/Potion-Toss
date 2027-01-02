@@ -42,6 +42,7 @@
     {
       "name": "xbyak",
       "version>=": "7.28"
-    }
+    },
+    "minhook"
   ]
 }

@@ -25,7 +25,10 @@ if(NOT smf_code EQUAL 0)
     message(FATAL_ERROR "Could not download SKSEMenuFramework.h: ${smf_status}")
 endif()
 
-add_commonlibsse_plugin(${PROJECT_NAME} SOURCES src/main.cpp src/menu.cpp)
+add_commonlibsse_plugin(${PROJECT_NAME} SOURCES src/main.cpp src/menu.cpp src/poison.cpp)
 target_include_directories(${PROJECT_NAME} PRIVATE ${CMAKE_BINARY_DIR}/smf)
 
 target_precompile_headers(${PROJECT_NAME} PRIVATE src/pch.h)
+
+find_package(minhook CONFIG REQUIRED)
+target_link_libraries(${PROJECT_NAME} PUBLIC minhook::minhook)
